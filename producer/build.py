@@ -332,7 +332,8 @@ def build(d, sb, tag):
         )
 
     check(
-        {"vk.video", "mobile-vk.com", "ok.games", "vkplay.com", "pally.info"} <= suffix,
+        {"vk.video", "mobile-vk.com", "ok.games", "vkplay.com", "pally.info",
+         "xn--d1aqf.xn--p1ai"} <= suffix,
         "missing reviewed domain",
     )
     merged = [n for v in (4, 6) for n in ip.collapse_addresses(nets[v] + vk[v])]
