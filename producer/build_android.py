@@ -158,9 +158,11 @@ def build_android(dist_dir: Path, out_dir: Path, sb_path: Path | None = None) ->
     (out_dir / "happ-routing-template.json").write_text(
         json.dumps(happ_profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    # INCY autorouting JSON (identical routing semantics, pulled directly via autorouting header/URL)
+    # The signing job injects the release version after sign.py allocates it.
+    incy = dict(happ_profile, DomainStrategy="IPOnDemand",
+                DirectIp=happ_profile["DirectIp"] + ["100.64.0.0/10", "127.0.0.0/8", "::1/128"])
     (out_dir / "incy-autorouting.json").write_text(
-        json.dumps(happ_profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        json.dumps(incy, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
     summary = {

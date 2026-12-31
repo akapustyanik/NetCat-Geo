@@ -25,6 +25,25 @@ ANDROID_INVENTORY = {
 SHARED_REFS = ("netcat-ip.dat", "netcat-ru.dat", "ru.srs", "ads.srs", "malware.srs")
 
 
+def finalize_incy(dist, adist, version, base):
+    path = adist / "incy-autorouting.json"
+    cfg = json.loads(path.read_bytes())
+    if (path.is_symlink() or cfg["Name"] != "NetCat RU Direct" or
+            cfg["DomainStrategy"] != "IPOnDemand" or cfg["RouteOrder"] != "direct-block-proxy" or
+            cfg["ProxySites"] or cfg["ProxyIp"] or cfg["GlobalProxy"] != "true" or
+            not {"geoip:netcat-ru", "100.64.0.0/10", "127.0.0.0/8", "::1/128"} <= set(cfg["DirectIp"])):
+        raise ValueError("INCY policy mismatch")
+    for field, root, name in (("Geositeurl", adist, "netcat-geosite.dat"), ("Geoipurl", dist, "netcat-ip.dat")):
+        data = (root / name).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if len(data) < 100000 or b"NETCAT-RU" not in data or (adist / (name + ".sha256")).read_text().strip() != digest:
+            raise ValueError("Bad DAT or sidecar")
+        if field == "Geoipurl" and base[name] != {"size": len(data), "sha256": digest}:
+            raise ValueError("Shared DAT mismatch")
+        cfg[field] = f"https://github.com/akapustyanik/NetCat-Geo/releases/download/ru-{version}/{name}"
+    path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def main():
     dist = Path("dist")
     adist = Path("dist-android")
@@ -36,6 +55,7 @@ def main():
     base_payload = json.loads(base_manifest["payload"] and base64.b64decode(base_manifest["payload"]))
     version = int(base_payload["version"])
     expiry = base_payload["expiresUtc"]
+    finalize_incy(dist, adist, version, base_payload["files"])
 
     files = {}
     for name in sorted(ANDROID_INVENTORY):

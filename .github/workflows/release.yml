@@ -65,4 +65,14 @@ jobs:
         run: |
           tag="ru-$VERSION"
           gh release create "$tag" dist/* dist-android/* --draft --target "$GITHUB_SHA" --title "$tag" --notes-file NOTICE.md
+          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$tag\") | .assets[] | [.name,.digest,.state] | @tsv" > "$RUNNER_TEMP/assets"
+          python3 -I - "$RUNNER_TEMP/assets" <<'PY'
+          import hashlib, pathlib, sys
+          expected = {p.name: ("sha256:" + hashlib.sha256(p.read_bytes()).hexdigest(), "uploaded")
+                      for d in ("dist", "dist-android") for p in pathlib.Path(d).iterdir()}
+          actual = {k: (digest, state) for k, digest, state in
+                    (line.split("\t") for line in pathlib.Path(sys.argv[1]).read_text().splitlines())}
+          if expected != actual:
+              raise SystemExit("Draft inventory or digest mismatch")
+          PY
           gh release edit "$tag" --draft=false --latest
