@@ -13,11 +13,14 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 ANDROID_INVENTORY = {
     "netcat-geosite.dat",
+    "netcat-geosite.dat.sha256",
+    "netcat-ip.dat.sha256",
     "ru-domain.json",
     "ru-domain.srs",
     "ru-ip.json",
     "ru-ip.srs",
     "happ-routing-template.json",
+    "incy-autorouting.json",
 }
 SHARED_REFS = ("netcat-ip.dat", "netcat-ru.dat", "ru.srs", "ads.srs", "malware.srs")
 

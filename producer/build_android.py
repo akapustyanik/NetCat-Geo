@@ -101,6 +101,12 @@ def build_android(dist_dir: Path, out_dir: Path, sb_path: Path | None = None) ->
     gs_path = out_dir / "netcat-geosite.dat"
     gs_path.write_bytes(blob)
 
+    # 1b. Sidecar .sha256 files for INCY delta check & integrity verification (pure 64-char hex)
+    gs_sha = digest(gs_path)
+    (out_dir / "netcat-geosite.dat.sha256").write_text(gs_sha + "\n", encoding="ascii")
+    ip_sha = digest(dist_dir / "netcat-ip.dat")
+    (out_dir / "netcat-ip.dat.sha256").write_text(ip_sha + "\n", encoding="ascii")
+
     # 2. Split sing-box v3 domain and IP rule-sets (for Hiddify DNS rules and granular routing)
     ru_domain_json = out_dir / "ru-domain.json"
     ru_ip_json = out_dir / "ru-ip.json"
@@ -150,6 +156,10 @@ def build_android(dist_dir: Path, out_dir: Path, sb_path: Path | None = None) ->
         "BlockIp": [],
     }
     (out_dir / "happ-routing-template.json").write_text(
+        json.dumps(happ_profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    # INCY autorouting JSON (identical routing semantics, pulled directly via autorouting header/URL)
+    (out_dir / "incy-autorouting.json").write_text(
         json.dumps(happ_profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
