@@ -1,0 +1,22 @@
+{
+  "vk-max-extended": "max.ru oneme.ru apptracer.ru trace-flow.ru sferum.ru sferum-platform.ru sferum-dev.ru tamtam.chat vk.com vk.ru vkontakte.ru vk.cc vk.me vk.link vk.company vk.team vk.design vk-apps.com vk-apps.ru vk-cdn.net cdn-vk.ru vk-portal.net vkcloud-static.ru vkuser.net userapi.com mvk.com vkgo.app vklive.app vkmessenger.app vkvideo.ru vkplay.ru vkplay.live vkclips.app vkuseraudio.com vkuseraudio.net vkuseraudio.ru vkuserlive.net vkuserphoto.ru vkuservideo.com vkuservideo.net vkuservideo.ru vk-analytics.ru mail.ru imgsmail.ru mycdn.me ok.ru okcdn.ru odnoklassniki.ru ok.games mrgcdn.ru mradx.net tracker.my.com tracker-api.my.com target.my.com rustore.ru youla.io youla.ru tarantool.io dzen.ru dzeninfra.ru vk.video vkuserlive.com vkontakte.com vkpay.ru vkusercdn.ru userapi.ru vkcs.cloud vkcdnservice.com vkcloud.kz vkcloud-static.kz cdn-vk.net vkmessenger.com bizmrg.com rustore.team rustore.tv mcs.st bk.ru list.ru inbox.ru odkl.ru ok.me mytrk.link smailru.net apiok.ru appsmail.ru myadx.net calls.okcdn.ru videowebrtc.okcdn.ru cloud.vk.com mcs.mail.ru id.vk.com music.vk.com ads.vk.com analytics.vk.com mobile-vk.com vkplay.com",
+  "ru-government-extended": "gov.ru gosuslugi.ru esia.gosuslugi.ru gu-st.ru government.ru kremlin.ru rkn.gov.ru digital.gov.ru nalog.ru mvd.ru rosreestr.gov.ru sfr.gov.ru cbr.ru roskazna.gov.ru mos.ru mosreg.ru edu.ru edu.gov.ru resh.edu.ru egisz.rosminzdrav.ru emias.info rt.ru rostelecom.ru rostec.ru rosatom.ru rosatom.com rosneft.ru rosneft.com gazprom.ru gazprom.com gazprom-neft.ru gazprom-neft.com gazprombank.ru sber.ru sberbank.ru sberbank.com vtb.ru vtb.com psbank.ru rzd.ru aeroflot.ru aeroflot.com pochta.ru дом.рф rosseti.ru nspk.ru sbp.nspk.ru 1tv.ru vgtrk.com tass.ru tass.com ria.ru russia.tv rt.com sputniknews.com smotrim.ru vesti.ru",
+  "ru-banks-extended": "pally.info robokassa.com payselection.com prodamus.online unitpay.money cloudpayments.com cloudpayments.ru qiwi.com alfabank.com tinkoff.com sberbank.online best2pay.net koronapay.com sberbank-tele.com sberbank.com pay.tbank-online.com preidentity.tbank-online.com alfa.me tochka.com moex.com alfa.bank gazprombank.com tbank.ru nspk.ru yookassa.ru yoomoney.ru",
+  "ru-extra": "ru su рф рус москва moscow tatar дети yandex.cloud yandexcloud.net yandexmetrica.com yandexadexchange.net webvisor.com webvisor.org yastatic.net yastat.net yandex.com yandex.net yandex.team yads.tech x5.group x5.tech x5static.net cdnvideo.ru mts.ru beeline.ru megafon.ru t2.ru selectel.ru timeweb.cloud reg.ru ozon.ru wildberries.ru avito.ru",
+  "asn": [
+    47541,
+    47542,
+    28709,
+    207581,
+    62243,
+    47764,
+    49988,
+    199295,
+    207970,
+    211963,
+    213235,
+    49797,
+    57973,
+    60863
+  ]
+}
