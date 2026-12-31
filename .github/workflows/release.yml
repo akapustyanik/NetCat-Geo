@@ -19,10 +19,17 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 producer/build.py --out dist
+      - run: python3 producer/build_android.py --dist dist --out dist-android
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: geo
           path: dist/
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: geo-android
+          path: dist-android/
           if-no-files-found: error
           retention-days: 2
 
@@ -40,17 +47,22 @@ jobs:
         with:
           name: geo
           path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: geo-android
+          path: dist-android
       - name: Validate inventory and sign
         env:
           GEO_SIGNING_KEY: ${{ secrets.GEO_SIGNING_KEY }}
         run: |
           version=$(/usr/bin/python3 -I sign.py)
           [[ "$version" =~ ^[0-9]{14}$ ]]
+          /usr/bin/python3 -I sign_android.py
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Stage assets and publish together
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="ru-$VERSION"
-          gh release create "$tag" dist/* --draft --target "$GITHUB_SHA" --title "$tag" --notes-file NOTICE.md
+          gh release create "$tag" dist/* dist-android/* --draft --target "$GITHUB_SHA" --title "$tag" --notes-file NOTICE.md
           gh release edit "$tag" --draft=false --latest
