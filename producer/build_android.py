@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+import build  # hardened HTTP layer from the main producer (same directory)
+
 SING_BOX_URL = "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz"
 SING_BOX_SHA256 = "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968"
 REPO_LATEST = "https://github.com/akapustyanik/NetCat-Geo/releases/latest/download/"
@@ -58,12 +60,7 @@ def ensure_sing_box(sb_path: Path | None, tmp: Path) -> Path:
     if sb_path and sb_path.exists():
         return sb_path
     archive = tmp / "sing-box.tar.gz"
-    sp.run(
-        ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
-         "--connect-timeout", "7", "--max-time", "120", "--max-filesize", "90000000",
-         "-o", str(archive), SING_BOX_URL],
-        check=True,
-    )
+    archive.write_bytes(build.fetch(SING_BOX_URL, 90000000, max_time=300))
     if digest(archive) != SING_BOX_SHA256:
         raise ValueError("sing-box SHA-256 mismatch")
     name = "sing-box-1.14.4-linux-amd64"

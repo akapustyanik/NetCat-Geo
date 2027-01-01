@@ -1,12 +1,25 @@
 #!/usr/bin/env python3
-"""Build a flat directory of unsigned NetCat Geo release assets. No credentials required."""
+"""Build a flat directory of unsigned NetCat Geo release assets.
+
+Upstream sources are fetched with bounded retries and explicit error
+classification. When GITHUB_TOKEN (or GH_TOKEN) is set, api.github.com
+requests are authenticated (5000 req/h) which avoids the unauthenticated
+60 req/h per-IP rate limit that broke scheduled runs. The token is only
+ever sent to api.github.com, is passed to curl through a stdin config (so
+it never appears in the process argv) and is never logged. Without a token
+the build still works: GitHub API failures fall back to the official
+releases/latest/download redirect path, which needs no REST API call.
+"""
 
 import argparse
 import collections
 import concurrent.futures as cf
+import email.utils
 import hashlib
 import ipaddress as ip
 import json
+import os
+import random
 import re
 import subprocess as sp
 import tarfile
@@ -14,13 +27,277 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path as P
+from urllib.parse import urlsplit
 
 etc = P(__file__).resolve().parent
 extra = etc / "domains.txt"
 
+GITHUB_API_HOST = "api.github.com"
+# Only GitHub's own asset hosts may serve release downloads we accept.
+GITHUB_ASSET_HOSTS = frozenset(
+    ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]
+)
+MAX_ATTEMPTS = 5  # bounded; retry loops never run forever
+RETRY_BACKOFF_BASE = 2.0  # seconds; wait = base * 2**(attempt-1), capped
+RETRY_BACKOFF_CAP = 30.0
+RETRY_JITTER = 1.5  # seconds of uniform jitter added to every wait
+RATE_LIMIT_RESET_MAX_WAIT = 90.0  # cap for waiting on X-RateLimit-Reset
+RETRY_AFTER_MAX_WAIT = 120.0  # cap for honouring Retry-After
+BASELINE_MAX_AGE_DAYS = 7.0  # anomaly baseline older than this is ignored
+ANOMALY_MIN_RATIO = 0.65  # mirrors the VPS-side anomaly policy
+ANOMALY_MAX_RATIO = 1.5
+
+
+def _log(message):
+    print(message, flush=True)
+
+
+class FetchError(RuntimeError):
+    """A source could not be fetched. Never carries credentials."""
+
+    def __init__(self, url, why):
+        super().__init__(f"{url}: {why}")
+        self.url = url
+        self.why = why
+
+
+class RateLimitError(FetchError):
+    def __init__(self, url, why, reset_epoch=None):
+        super().__init__(url, why)
+        self.reset_epoch = reset_epoch
+
+
+class NotFoundError(FetchError):
+    pass
+
+
+Response = collections.namedtuple("Response", "exit_code code headers locations body stderr")
+
 
 def run(*a, **kw):
     return sp.run(a, check=True, **kw)
+
+
+def _curl_config(token):
+    escaped = token.replace("\\", "\\\\").replace('"', '\\"')
+    return f'header = "Authorization: Bearer {escaped}"\n'
+
+
+def _parse_headers(path):
+    """Return (headers, locations) from a curl -D dump (all redirect hops)."""
+    headers, locations = {}, []
+    if not path.exists():
+        return headers, locations
+    for line in path.read_text(errors="replace").splitlines():
+        if not line or line.startswith("HTTP/") or ":" not in line:
+            continue
+        name, _, value = line.partition(":")
+        name = name.strip().lower()
+        value = value.strip()
+        headers[name] = value
+        if name == "location":
+            locations.append(value)
+    return headers, locations
+
+
+def curl_attempt(url, *, limit, max_time, token):
+    """One curl attempt. Returns a Response; the token goes via stdin config."""
+    with tempfile.TemporaryDirectory() as td:
+        body_path = P(td) / "body"
+        hdr_path = P(td) / "headers"
+        argv = [
+            "curl", "-q", "-sSL",
+            "--proto", "=https", "--proto-redir", "=https",
+            "--max-redirs", "10",
+            "--connect-timeout", "7",
+            "--max-time", str(max_time),
+            "--max-filesize", str(limit),
+            "-o", str(body_path), "-D", str(hdr_path), "-w", "%{http_code}",
+        ]
+        config = None
+        if token:
+            argv += ["-K", "-"]
+            config = _curl_config(token)
+        try:
+            proc = sp.run(
+                argv + [url],
+                input=config.encode() if config else None,
+                capture_output=True,
+                timeout=max_time + 30,
+            )
+        except sp.TimeoutExpired:
+            return Response(28, None, {}, [], b"", "python-level timeout")
+        code = None
+        out = proc.stdout.decode(errors="replace").strip()
+        if out.isdigit() and int(out) > 0:
+            code = int(out)
+        headers, locations = _parse_headers(hdr_path)
+        body = body_path.read_bytes() if body_path.exists() else b""
+        stderr = proc.stderr.decode(errors="replace")[:500]
+        return Response(proc.returncode, code, headers, locations, body, stderr)
+
+
+def _default_max_time(url):
+    return 45 if "stat.ripe.net" in url else 120
+
+
+def _backoff(attempt):
+    return min(RETRY_BACKOFF_BASE * 2 ** (attempt - 1), RETRY_BACKOFF_CAP)
+
+
+def _rate_limit_wait(reset_epoch):
+    if not reset_epoch:
+        return RETRY_BACKOFF_BASE
+    return min(max(reset_epoch - time.time(), 0) + 1, RATE_LIMIT_RESET_MAX_WAIT)
+
+
+def _retry_after_seconds(value):
+    if not value:
+        return None
+    try:
+        return max(int(value), 0)
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max((when - datetime.now(timezone.utc)).total_seconds(), 0)
+
+
+def _int_or(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _snippet(body):
+    text = body.decode("utf-8", errors="replace").strip()
+    return text[:200] if text else ""
+
+
+def _validate_redirect_hosts(url, locations):
+    """GitHub URLs may only redirect inside GitHub's own asset hosts."""
+    if urlsplit(url).hostname != "github.com":
+        return
+    for loc in locations:
+        parts = urlsplit(loc)
+        if parts.scheme != "https" or parts.hostname not in GITHUB_ASSET_HOSTS:
+            raise FetchError(url, f"redirect outside GitHub hosts: {loc[:120]}")
+
+
+def fetch_tracked(url, limit, *, token=None, max_time=None, attempts=MAX_ATTEMPTS,
+                  transport=None, sleep=None, log=None):
+    """Fetch url with bounded retries; returns (body, redirect_locations).
+
+    Retryable: network errors, 403 (rate limit or other), 429 (Retry-After),
+    5xx and a first 404. Deterministic failures (bad URL, oversize, JSON body
+    handled by callers) fail fast. The token is attached only for
+    api.github.com URLs and passed to curl via a stdin config, never argv.
+    """
+    transport = transport or curl_attempt
+    sleep = sleep or time.sleep
+    log = log or _log
+    auth = token if token and urlsplit(url).hostname == GITHUB_API_HOST else None
+    last_err = None
+    for attempt in range(1, attempts + 1):
+        resp = transport(url, limit=limit, max_time=max_time or _default_max_time(url), token=auth)
+        if resp.exit_code == 0 and resp.code is not None and 200 <= resp.code < 300:
+            if not resp.body:
+                raise FetchError(url, "empty body")
+            if len(resp.body) > limit:
+                raise FetchError(url, f"oversize: {len(resp.body)} > {limit}")
+            _validate_redirect_hosts(url, resp.locations)
+            note = ""
+            if auth and resp.headers.get("x-ratelimit-remaining"):
+                note = f" (api remaining: {resp.headers['x-ratelimit-remaining']})"
+            log(f"[fetch] {url}: {len(resp.body)} bytes{note}")
+            return resp.body, resp.locations
+        wait = _backoff(attempt)
+        code = resp.code
+        if code is not None and code >= 300:
+            if code == 403 and resp.headers.get("x-ratelimit-remaining") == "0":
+                reset = _int_or(resp.headers.get("x-ratelimit-reset"), 0)
+                wait = _rate_limit_wait(reset)
+                last_err = RateLimitError(
+                    url,
+                    f"HTTP 403 rate limit exceeded, window resets in "
+                    f"~{max(int(reset - time.time()), 0)}s"
+                    + (f"; body: {_snippet(resp.body)}" if resp.body else ""),
+                    reset_epoch=reset or None,
+                )
+            elif code == 429:
+                retry_after = _retry_after_seconds(resp.headers.get("retry-after"))
+                if retry_after is not None:
+                    wait = min(retry_after, RETRY_AFTER_MAX_WAIT)
+                    last_err = FetchError(url, f"HTTP 429, Retry-After {retry_after:.0f}s")
+                else:
+                    last_err = FetchError(url, "HTTP 429 without Retry-After")
+            elif code == 401 and auth:
+                auth = None
+                last_err = FetchError(url, "HTTP 401 token rejected; retrying unauthenticated")
+            elif code == 403:
+                last_err = FetchError(
+                    url, "HTTP 403 (not a rate limit)"
+                    + (f"; body: {_snippet(resp.body)}" if resp.body else "")
+                )
+            elif code == 404:
+                last_err = NotFoundError(url, "HTTP 404")
+                if attempt == 1:
+                    wait = 1.0
+                else:
+                    break
+            elif 500 <= code < 600:
+                last_err = FetchError(url, f"HTTP {code}")
+            else:
+                last_err = FetchError(
+                    url, f"HTTP {code} not followed (curl exit {resp.exit_code})"
+                )
+        elif resp.exit_code == 63:
+            raise FetchError(url, "max filesize exceeded")
+        elif resp.exit_code in (2, 3):
+            raise FetchError(url, f"curl exit {resp.exit_code}: {resp.stderr}")
+        else:
+            last_err = FetchError(
+                url,
+                f"no HTTP response (curl exit {resp.exit_code}): {resp.stderr}",
+            )
+        if attempt < attempts:
+            delay = wait + random.uniform(0, RETRY_JITTER)
+            log(f"[fetch] {url}: attempt {attempt}/{attempts}: {last_err}; retrying in {delay:.1f}s")
+            sleep(delay)
+    raise last_err
+
+
+def fetch(url, limit, **kw):
+    return fetch_tracked(url, limit, **kw)[0]
+
+
+def fetch_json(url, limit, **kw):
+    raw = fetch(url, limit, **kw)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise FetchError(url, f"invalid JSON: {exc}") from exc
+
+
+def fetch_record(meta, url, name, lim, license, *, token=None, log=None):
+    """Fetch a source and record its provenance in meta["source"][name]."""
+    log = log or _log
+    raw = fetch(url, lim, token=token, log=log)
+    meta["source"][name] = dict(
+        url=url,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        license=license,
+        fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    )
+    log(f"[source] {name}: sha256 {meta['source'][name]['sha256'][:16]}")
+    return raw.decode("utf-8-sig")
 
 
 def var(b, i):
@@ -90,7 +367,21 @@ def covered(s, ds):
     return any(".".join(x[i:]) in ds for i in range(len(x)))
 
 
-def extdata(d, policy):
+def _tag_from_locations(locations, owner, repo, asset):
+    """Extract an immutable release tag from redirect Location headers."""
+    pattern = re.compile(
+        r"^https://github\.com/" + re.escape(owner) + "/" + re.escape(repo)
+        + r"/releases/download/([^/?#]+)/" + re.escape(asset) + r"($|\?)"
+    )
+    for loc in locations:
+        match = pattern.match(loc)
+        if match:
+            return match.group(1)
+    return None
+
+
+def extdata(d, policy, *, token=None, log=None):
+    log = log or _log
     meta = {
         "schema": 2,
         "built_utc": datetime.now(timezone.utc).isoformat(),
@@ -100,12 +391,10 @@ def extdata(d, policy):
         "format": "domain: suffix inclusive, full: exact, CIDR per line. DIRECT client / BLOCK server.",
     }
 
-    def grab(url, name, lim, license):
-        b = fetch(url, lim)
-        meta["source"][name] = dict(
-            url=url, sha256=hashlib.sha256(b).hexdigest(), license=license
-        )
-        return b.decode("utf-8-sig")
+    def fetch_source(url, name, lim, license):
+        return fetch_record(meta, url, name, lim, license, token=token, log=log)
+
+    grab = fetch_source  # internal name kept for the untouched call sites below
 
     def bgp(a):
         def data(t):
@@ -175,27 +464,8 @@ def extdata(d, policy):
             for x in names
             if covered(x, cats[g]) or (g != groups[0] and x.endswith(".ru"))
         )
-    r = json.loads(
-        grab(
-            "https://api.github.com/repos/kyoresuas/ru-direct/releases/latest",
-            "kyoresuas-release",
-            2000000,
-            "MIT",
-        )
-    )
-    a = next(x for x in r["assets"] if x["name"] == "ru-standard.domains.txt")
-    check(
-        a["browser_download_url"].startswith(
-            "https://github.com/kyoresuas/ru-direct/releases/download/"
-        ),
-        "release URL",
-    )
-    ky = grab(a["browser_download_url"], "kyoresuas", 1500000, "MIT")
-    check(
-        "sha256:" + meta["source"]["kyoresuas"]["sha256"] == a["digest"],
-        "kyoresuas mismatch",
-    )
-    meta["source"]["kyoresuas"]["version"] = r["tag_name"]
+    ky, ky_version = kyoresuas(meta, token, log)
+    meta["source"]["kyoresuas"]["version"] = ky_version
     extra_names = set()
     reviewed = set.union(*cats.values())
     for k, txt in [
@@ -214,7 +484,7 @@ def extdata(d, policy):
             7500000,
             "GPL-3.0",
         )
-    except sp.CalledProcessError:
+    except FetchError:
         tif = grab(
             "https://hagezi-mirror.dnsbunker.org/wildcard/tif.mini-onlydomains.txt",
             "HaGeZi",
@@ -235,7 +505,117 @@ def extdata(d, policy):
     return meta, cats, vk, malware
 
 
-def build(d, sb, tag):
+def kyoresuas(meta, token, log):
+    """ru-standard.domains.txt via the GitHub API when possible; otherwise via
+    the official releases/latest/download redirect verified against the
+    release's own SHA256SUMS asset. Returns (text, version)."""
+    api = "https://api.github.com/repos/kyoresuas/ru-direct/releases/latest"
+    try:
+        r = fetch_json(api, 2000000, token=token, max_time=30, log=log)
+        a = next(x for x in r["assets"] if x["name"] == "ru-standard.domains.txt")
+        check(
+            a["browser_download_url"].startswith(
+                "https://github.com/kyoresuas/ru-direct/releases/download/"
+            ),
+            "release URL",
+        )
+        ky = fetch_record(
+            meta, a["browser_download_url"], "kyoresuas", 1500000, "MIT",
+            token=token, log=log,
+        )
+        check(
+            "sha256:" + meta["source"]["kyoresuas"]["sha256"] == a["digest"],
+            "kyoresuas mismatch",
+        )
+        return ky, r["tag_name"]
+    except (FetchError, ValueError, KeyError, StopIteration) as exc:
+        log(f"[kyoresuas] API path failed ({exc!r}); using releases/latest/download")
+    url = "https://github.com/kyoresuas/ru-direct/releases/latest/download/ru-standard.domains.txt"
+    raw, locations = fetch_tracked(url, 1500000, max_time=120, log=log)
+    meta["source"]["kyoresuas"] = dict(
+        url=url,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        license="MIT",
+        fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        via="release-latest-redirect",
+    )
+    sums = fetch(
+        "https://github.com/kyoresuas/ru-direct/releases/latest/download/SHA256SUMS",
+        200000,
+        max_time=60,
+        log=log,
+    ).decode("utf-8-sig")
+    expected = None
+    for line in sums.splitlines():
+        parts = line.split()
+        if (
+            len(parts) == 2
+            and parts[1] == "ru-standard.domains.txt"
+            and re.fullmatch("[0-9a-f]{64}", parts[0])
+        ):
+            expected = parts[0]
+            break
+    check(expected is not None, "SHA256SUMS entry missing")
+    check(
+        hashlib.sha256(raw).hexdigest() == expected,
+        "kyoresuas SHA256SUMS mismatch",
+    )
+    tag = _tag_from_locations(locations, "kyoresuas", "ru-direct", "ru-standard.domains.txt")
+    return raw.decode("utf-8-sig"), tag or "latest"
+
+
+def previous_groups(log=None):
+    """Last Known Good reference: the previously published release metadata.
+
+    Soft dependency: returns None (skip the relative anomaly check) when the
+    baseline is unavailable, malformed or older than BASELINE_MAX_AGE_DAYS.
+    """
+    log = log or _log
+    repo = os.environ.get("GITHUB_REPOSITORY") or "akapustyanik/NetCat-Geo"
+    url = f"https://github.com/{repo}/releases/latest/download/metadata.json"
+    try:
+        meta = json.loads(fetch(url, 4000000, max_time=60, log=log))
+        built = datetime.fromisoformat(meta["built_utc"])
+        if built.tzinfo is None:
+            built = built.replace(tzinfo=timezone.utc)
+        age_days = (datetime.now(timezone.utc) - built).total_seconds() / 86400
+        if age_days > BASELINE_MAX_AGE_DAYS:
+            log(f"[anomaly] baseline release {meta.get('release')} is {age_days:.1f}d old; skip")
+            return None
+        baseline_groups = {
+            k: v for k, v in meta.get("groups", {}).items() if isinstance(v, int)
+        }
+        if not baseline_groups:
+            return None
+        return {"release": meta.get("release"), "age_days": age_days, "groups": baseline_groups}
+    except Exception as exc:  # advisory baseline must never break the build
+        log(f"[anomaly] baseline unavailable ({exc!r}); skip relative check")
+        return None
+
+
+def check_anomaly(new_groups, baseline, log=None):
+    """Fail on anomalous group-count changes versus the previous release.
+
+    Bounds mirror the VPS-side policy (0.65x..1.5x per group) so a release
+    the VPS would reject is never published. Raises ValueError on anomaly.
+    """
+    if not baseline:
+        return
+    log = log or _log
+    problems = []
+    for name, old in baseline["groups"].items():
+        new = new_groups.get(name)
+        if not isinstance(new, int) or not old * ANOMALY_MIN_RATIO <= new <= old * ANOMALY_MAX_RATIO:
+            problems.append(f"{name}: {old} -> {new}")
+    if problems:
+        raise ValueError(
+            "anomalous group counts versus previous release "
+            f"{baseline['release']}: " + "; ".join(problems)
+        )
+    log(f"[anomaly] counts within bounds versus {baseline['release']}")
+
+
+def build(d, sb, dl):
     meta, cats, vk, malware = extdata(d, json.loads((etc / "policy.json").read_text()))
     nets = {4: [], 6: []}
     for k, vals in records(d / "geoip.dat", {"RU"}):
@@ -379,12 +759,30 @@ def build(d, sb, tag):
     for n in ["geoip.dat", "geosite.dat"]:
         meta["source"][n] = dict(
             sha256=digest(d / n),
-            url="https://github.com/Loyalsoldier/v2ray-rules-dat",
+            url=(
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/"
+                + dl["tag"]
+                + "/"
+                + n
+            ),
             license="GPL-3.0 repository, upstream licenses apply",
+            via=dl["via"],
+            fetched_utc=dl["fetched_utc"],
         )
 
         (d / n).unlink()
-    meta["release"] = tag
+    baseline = previous_groups()
+    check_anomaly(meta["groups"], baseline)
+    meta["anomaly_baseline"] = (
+        {
+            "release": baseline["release"],
+            "age_days": round(baseline["age_days"], 2),
+            "checked": True,
+        }
+        if baseline
+        else {"checked": False}
+    )
+    meta["release"] = dl["tag"]
     meta["sha256"] = {x.name: digest(x) for x in d.glob("*") if x.is_file()}
     meta["policy_sha256"] = digest(etc / "policy.json")
     meta["extra_sha256"] = digest(extra)
@@ -396,66 +794,88 @@ def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
 
-def fetch(url, limit):
-    out = sp.check_output(
-        [
-            "curl",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--retry",
-            "3",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "7",
-            "--max-time",
-            "45" if "stat.ripe.net" in url else "120",
-            "--max-filesize",
-            str(limit),
-            url,
-        ]
+def _loyalsoldier_asset(tag, name):
+    return (
+        "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/"
+        + tag
+        + "/"
+        + name
     )
-    if len(out) > limit:
-        raise ValueError("oversize")
-    return out
 
 
-def write_rules(d, name, rules, sb):
-    src = d / (name + ".json")
-    src.write_text(json.dumps({"version": 3, "rules": rules}))
-    run(sb, "rule-set", "compile", "--output", d / (name + ".srs"), src)
+def _download_via_redirect(d, log):
+    """Fallback without the REST API: official releases/latest/download.
 
-
-def download(d):
-    rel = json.loads(
-        fetch(
-            "https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest",
-            4000000,
-        )
-    )
-    tag = rel["tag_name"]
-    if not re.fullmatch("[0-9]{12,14}", tag):
-        raise ValueError("release")
-    print("release", tag, flush=True)
+    The redirect chain reveals the immutable tag; the second file is then
+    fetched through the pinned tag URL so GeoIP and GeoSite versions always
+    match. Both files are verified against the release's own .sha256sum
+    assets. Returns the tag.
+    """
+    base = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/"
+    geoip_body, locations = fetch_tracked(base + "geoip.dat", 64000000, max_time=300, log=log)
+    tag = _tag_from_locations(locations, "Loyalsoldier", "v2ray-rules-dat", "geoip.dat")
+    check(tag is not None and re.fullmatch("[0-9]{12,14}", tag or ""), "release tag from redirect")
+    (d / "geoip.dat").write_bytes(geoip_body)
     for name in ["geoip.dat", "geosite.dat"]:
-        a = next(x for x in rel["assets"] if x["name"] == name)
-        checksum = a["digest"]
-        if not re.fullmatch("sha256:[0-9a-f]{64}", checksum):
-            raise ValueError("missing SHA256")
-        (d / name).write_bytes(
-            fetch(
-                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/"
-                + tag
-                + "/"
-                + name,
-                64000000,
+        if name == "geosite.dat":
+            (d / name).write_bytes(
+                fetch(_loyalsoldier_asset(tag, name), 64000000, max_time=300, log=log)
             )
+        sums = fetch(
+            _loyalsoldier_asset(tag, name + ".sha256sum"), 4096, max_time=60, log=log
+        ).decode("utf-8", errors="replace").split()
+        check(sums and re.fullmatch("[0-9a-f]{64}", sums[0]), f"{name}.sha256sum format")
+        check(
+            digest(d / name) == sums[0],
+            f"{name} SHA256 mismatch (release checksum asset)",
         )
-        if "sha256:" + digest(d / name) != checksum:
-            raise ValueError("SHA256 mismatch")
-
     return tag
+
+
+def download(d, token=None, log=None):
+    """Fetch geoip.dat/geosite.dat. Returns provenance dict with tag and via."""
+    log = log or _log
+    api = "https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest"
+    try:
+        rel = fetch_json(api, 4000000, token=token, max_time=30, log=log)
+        tag = rel["tag_name"]
+        if not re.fullmatch("[0-9]{12,14}", tag):
+            raise ValueError("release")
+        log(f"[download] API release tag {tag}")
+        for name in ["geoip.dat", "geosite.dat"]:
+            a = next(x for x in rel["assets"] if x["name"] == name)
+            checksum = a["digest"]
+            if not re.fullmatch("sha256:[0-9a-f]{64}", checksum):
+                raise ValueError("missing SHA256")
+            (d / name).write_bytes(
+                fetch(_loyalsoldier_asset(tag, name), 64000000, max_time=300, log=log)
+            )
+            if "sha256:" + digest(d / name) != checksum:
+                raise ValueError("SHA256 mismatch")
+        return {
+            "tag": tag,
+            "via": "github-api",
+            "fetched_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    except (FetchError, ValueError, KeyError, StopIteration) as exc:
+        log(f"[download] API path failed ({exc!r}); falling back to releases/latest/download")
+    last = None
+    for attempt in (1, 2):
+        try:
+            tag = _download_via_redirect(d, log)
+            log(f"[download] redirect fallback release tag {tag}")
+            return {
+                "tag": tag,
+                "via": "release-latest-redirect",
+                "fetched_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        except (FetchError, ValueError) as exc:
+            last = exc
+            log(f"[download] redirect attempt {attempt} failed: {exc!r}")
+    raise FetchError(
+        "https://github.com/Loyalsoldier/v2ray-rules-dat",
+        f"API and redirect paths both failed; last error: {last}",
+    )
 
 
 def compiler(tmp):
@@ -467,6 +887,7 @@ def compiler(tmp):
             + name
             + ".tar.gz",
             90000000,
+            max_time=300,
         )
     )
     check(
@@ -491,9 +912,16 @@ if __name__ == "__main__":
     check(
         not dest.exists() or not any(dest.iterdir()), "output directory must be empty"
     )
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None
+    print(
+        "[auth] GITHUB_TOKEN present; api.github.com requests authenticated"
+        if token
+        else "[auth] no GITHUB_TOKEN; unauthenticated API with redirect fallback",
+        flush=True,
+    )
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         staging = P(tmp) / "out"
         staging.mkdir()
-        build(staging, compiler(P(tmp)), download(staging))
+        build(staging, compiler(P(tmp)), download(staging, token))
         staging.replace(dest)
     print("OK", len(list(dest.iterdir())), "files")
