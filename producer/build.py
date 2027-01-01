@@ -300,6 +300,12 @@ def fetch_record(meta, url, name, lim, license, *, token=None, log=None):
     return raw.decode("utf-8-sig")
 
 
+def write_rules(d, name, rules, sb):
+    src = d / (name + ".json")
+    src.write_text(json.dumps({"version": 3, "rules": rules}))
+    run(sb, "rule-set", "compile", "--output", d / (name + ".srs"), src)
+
+
 def var(b, i):
     n = 0
     for k in range(10):
@@ -511,7 +517,14 @@ def kyoresuas(meta, token, log):
     release's own SHA256SUMS asset. Returns (text, version)."""
     api = "https://api.github.com/repos/kyoresuas/ru-direct/releases/latest"
     try:
-        r = fetch_json(api, 2000000, token=token, max_time=30, log=log)
+        raw = fetch(api, 2000000, token=token, max_time=30, log=log)
+        r = json.loads(raw)
+        meta["source"]["kyoresuas-release"] = dict(
+            url=api,
+            sha256=hashlib.sha256(raw).hexdigest(),
+            license="MIT",
+            fetched_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
         a = next(x for x in r["assets"] if x["name"] == "ru-standard.domains.txt")
         check(
             a["browser_download_url"].startswith(
