@@ -36,6 +36,7 @@ i1.mybook.io
 i2.mybook.io
 i3.mybook.io
 ibe.s7cdn.online
+imgproxy.yani.tv
 infra01.mybook.tech
 jsperf-mobile.amocrm.com
 kari.com
@@ -78,6 +79,7 @@ sber-zvuk.com
 sberbank.online
 sipuni.com
 smartavia.com
+solodcdn.com
 spartak.com
 spb.ru
 spbtv.com
