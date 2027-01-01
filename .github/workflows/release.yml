@@ -15,18 +15,48 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 producer/build.py --out dist
-      - run: python3 producer/build_android.py --dist dist --out dist-android
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - name: Build unsigned assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 producer/build.py --out dist
+      # Best-effort diagnostics after a build failure: the historical failure
+      # (run 53115628482) was an unauthenticated API 403 with no visible
+      # headers. This step never fails the job; it only explains the failure.
+      - name: Diagnose GitHub API access after failure
+        if: failure()
+        env:
+          GH_TOKEN_DIAG: ${{ github.token }}
+        run: |
+          set -u
+          probe() {
+            local label="$1"; shift
+            local code
+            code=$(curl -sS -o "$RUNNER_TEMP/api-probe-body.txt" -D "$RUNNER_TEMP/api-probe-head.txt" \
+              -w '%{http_code}' --max-time 30 "$@" \
+              https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest) || code=none
+            echo "::group::GitHub API probe ($label)"
+            echo "http status: $code"
+            grep -iE '^(HTTP|x-ratelimit|retry-after)' "$RUNNER_TEMP/api-probe-head.txt" || true
+            head -c 400 "$RUNNER_TEMP/api-probe-body.txt" 2>/dev/null || true
+            echo; echo "::endgroup::"
+            rm -f "$RUNNER_TEMP/api-probe-body.txt" "$RUNNER_TEMP/api-probe-head.txt"
+          }
+          probe unauthenticated
+          if [ -n "${GH_TOKEN_DIAG:-}" ]; then
+            probe authenticated -H "Authorization: Bearer $GH_TOKEN_DIAG"
+          fi
+      - name: Build Android assets
+        run: python3 producer/build_android.py --dist dist --out dist-android
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: geo
           path: dist/
           if-no-files-found: error
           retention-days: 2
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: geo-android
           path: dist-android/
@@ -40,14 +70,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: geo
           path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: geo-android
           path: dist-android
@@ -66,13 +96,5 @@ jobs:
           tag="ru-$VERSION"
           gh release create "$tag" dist/* dist-android/* --draft --target "$GITHUB_SHA" --title "$tag" --notes-file NOTICE.md
           gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$tag\") | .assets[] | [.name,.digest,.state] | @tsv" > "$RUNNER_TEMP/assets"
-          python3 -I - "$RUNNER_TEMP/assets" <<'PY'
-          import hashlib, pathlib, sys
-          expected = {p.name: ("sha256:" + hashlib.sha256(p.read_bytes()).hexdigest(), "uploaded")
-                      for d in ("dist", "dist-android") for p in pathlib.Path(d).iterdir()}
-          actual = {k: (digest, state) for k, digest, state in
-                    (line.split("\t") for line in pathlib.Path(sys.argv[1]).read_text().splitlines())}
-          if expected != actual:
-              raise SystemExit("Draft inventory or digest mismatch")
-          PY
+          python3 -I verify_assets.py "$RUNNER_TEMP/assets" dist dist-android
           gh release edit "$tag" --draft=false --latest
