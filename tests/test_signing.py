@@ -156,6 +156,52 @@ def test_android_shared_refs_match_base(signing_env):
         assert ref in base_payload["files"]
 
 
+def test_sign_android_end_to_end_geo_autoupdate_fields(signing_env, monkeypatch):
+    # Mirrors the publish job: sign.py allocates the version, then sign_android.py
+    # finalizes and signs the Android assets. The finalized INCY profile must carry
+    # release-pinned DAT URLs (integrity/consistency, f924eb5) AND a monotonic
+    # LastUpdated marker (geo auto-update signal, INCY docs docs.incy.cc/routing).
+    import sign
+    import sign_android
+
+    adist = signing_env["dist"].parent / "dist-android"
+    _make_adist(adist, signing_env["dist"])
+    sign.main()
+    # sign.main() pops the key from os.environ; the Android signer needs it again.
+    monkeypatch.setenv("GEO_SIGNING_KEY", signing_env["pem"].decode())
+    sign_android.main()
+
+    android_manifest = json.loads((adist / "manifest-android.json").read_text())
+    assert set(android_manifest) == {"payload", "signature"}
+    payload = verify_manifest(adist / "manifest-android.json", signing_env["public_der"])
+    assert payload["kind"] == "netcat-geo-android"
+    base_payload = verify_manifest(signing_env["dist"] / "manifest.json", signing_env["public_der"])
+    assert payload["version"] == base_payload["version"]
+    # The signed Android manifest must cover the finalized profile as published.
+    incy_bytes = (adist / "incy-autorouting.json").read_bytes()
+    assert payload["files"]["incy-autorouting.json"]["sha256"] == hashlib.sha256(incy_bytes).hexdigest()
+
+    cfg = json.loads(incy_bytes)
+    version = payload["version"]
+    assert cfg["Geoipurl"] == f"https://github.com/akapustyanik/NetCat-Geo/releases/download/ru-{version}/netcat-ip.dat"
+    assert cfg["Geositeurl"] == f"https://github.com/akapustyanik/NetCat-Geo/releases/download/ru-{version}/netcat-geosite.dat"
+    # Real 14-digit versions always carry the freshness marker, equal to the
+    # release UTC timestamp and therefore within seconds of the signing time.
+    assert cfg["LastUpdated"] == str(sign_android.release_epoch(version))
+    epoch = int(cfg["LastUpdated"])
+    now = int(datetime.now(timezone.utc).timestamp())
+    assert abs(epoch - now) <= 120
+    # Sidecars in the release match the pinned DAT content (client verification
+    # path): netcat-geosite.dat lives in dist-android, netcat-ip.dat is a shared
+    # asset from dist (SHARED_REFS), both referenced by their .sha256 sidecars.
+    for sidecar, dat_root, dat in (
+        ("netcat-geosite.dat.sha256", adist, "netcat-geosite.dat"),
+        ("netcat-ip.dat.sha256", signing_env["dist"], "netcat-ip.dat"),
+    ):
+        digest = hashlib.sha256((dat_root / dat).read_bytes()).hexdigest()
+        assert (adist / sidecar).read_text().strip() == digest
+
+
 def _make_adist(adist, dist):
     adist.mkdir(parents=True, exist_ok=True)
     dist.mkdir(parents=True, exist_ok=True)
@@ -254,3 +300,92 @@ def test_finalize_incy_rejects_shared_dat_mismatch(tmp_path):
     base = {"netcat-ip.dat": {"size": 1, "sha256": "e" * 64}}
     with pytest.raises(ValueError, match="Shared DAT mismatch"):
         sign_android.finalize_incy(dist, adist, 1, base)
+
+
+# --- INCY geo auto-update: LastUpdated freshness marker ---------------------
+# INCY docs (docs.incy.cc/routing): LastUpdated is a documented profile field
+# ("Unix timestamp. Controls forced geo file updates on first save or when
+# updating the profile with a newer timestamp"). Pinned DAT URLs are immutable
+# per release, so finalize_incy must bump LastUpdated on every real release to
+# signal the client that geo files need re-checking on profile update.
+
+
+def test_release_epoch_parses_real_versions():
+    import sign_android
+
+    assert sign_android.release_epoch(20270101112051) == int(
+        datetime(2027, 1, 1, 11, 20, 51, tzinfo=timezone.utc).timestamp()
+    )
+    assert sign_android.release_epoch("20270101112051") == sign_android.release_epoch(20270101112051)
+    # Legacy/synthetic versions stay backward compatible (no LastUpdated).
+    assert sign_android.release_epoch(1) is None
+    assert sign_android.release_epoch(202612312203) is None
+    # 14 digits but impossible calendar date -> None, not an exception.
+    assert sign_android.release_epoch(99999999999999) is None
+    # Outside the plausibility window -> None.
+    assert sign_android.release_epoch(20191231235959) is None
+
+
+def test_finalize_incy_adds_last_updated_for_real_releases(tmp_path):
+    import sign_android
+
+    dist = tmp_path / "dist"
+    adist = tmp_path / "dist-android"
+    _make_adist(adist, dist)
+    ipdat = (dist / "netcat-ip.dat").read_bytes()
+    base = {"netcat-ip.dat": {"size": len(ipdat), "sha256": hashlib.sha256(ipdat).hexdigest()}}
+    sign_android.finalize_incy(dist, adist, 20270101112051, base)
+    cfg = json.loads((adist / "incy-autorouting.json").read_text())
+    # The pinning from f924eb5 must survive: URLs stay release-pinned.
+    assert cfg["Geoipurl"].endswith("/releases/download/ru-20270101112051/netcat-ip.dat")
+    assert cfg["Geositeurl"].endswith("/releases/download/ru-20270101112051/netcat-geosite.dat")
+    # LastUpdated: documented string field carrying the release UTC timestamp.
+    assert cfg["LastUpdated"] == str(int(datetime(2027, 1, 1, 11, 20, 51, tzinfo=timezone.utc).timestamp()))
+    assert isinstance(cfg["LastUpdated"], str)
+    # Routing policy fields are untouched (constraint: only update parameters).
+    assert cfg["Name"] == "NetCat RU Direct"
+    assert cfg["DomainStrategy"] == "IPOnDemand"
+    assert "geoip:netcat-ru" in cfg["DirectIp"]
+
+
+def test_finalize_incy_last_updated_is_monotonic(tmp_path):
+    import sign_android
+
+    dist = tmp_path / "dist"
+    adist = tmp_path / "dist-android"
+    _make_adist(adist, dist)
+    ipdat = (dist / "netcat-ip.dat").read_bytes()
+    base = {"netcat-ip.dat": {"size": len(ipdat), "sha256": hashlib.sha256(ipdat).hexdigest()}}
+    sign_android.finalize_incy(dist, adist, 20270101112051, base)
+    first = json.loads((adist / "incy-autorouting.json").read_text())
+    sign_android.finalize_incy(dist, adist, 20270102112051, base)
+    second = json.loads((adist / "incy-autorouting.json").read_text())
+    assert int(second["LastUpdated"]) > int(first["LastUpdated"])
+
+
+def test_finalize_incy_omits_last_updated_for_legacy_versions(tmp_path):
+    import sign_android
+
+    dist = tmp_path / "dist"
+    adist = tmp_path / "dist-android"
+    _make_adist(adist, dist)
+    ipdat = (dist / "netcat-ip.dat").read_bytes()
+    base = {"netcat-ip.dat": {"size": len(ipdat), "sha256": hashlib.sha256(ipdat).hexdigest()}}
+    sign_android.finalize_incy(dist, adist, 202612312203, base)
+    cfg = json.loads((adist / "incy-autorouting.json").read_text())
+    assert "LastUpdated" not in cfg
+    assert cfg["Geoipurl"].endswith("/releases/download/ru-202612312203/netcat-ip.dat")
+
+
+def test_finalize_incy_is_idempotent(tmp_path):
+    import sign_android
+
+    dist = tmp_path / "dist"
+    adist = tmp_path / "dist-android"
+    _make_adist(adist, dist)
+    ipdat = (dist / "netcat-ip.dat").read_bytes()
+    base = {"netcat-ip.dat": {"size": len(ipdat), "sha256": hashlib.sha256(ipdat).hexdigest()}}
+    sign_android.finalize_incy(dist, adist, 20270101112051, base)
+    once = (adist / "incy-autorouting.json").read_bytes()
+    sign_android.finalize_incy(dist, adist, 20270101112051, base)
+    assert (adist / "incy-autorouting.json").read_bytes() == once
