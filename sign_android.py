@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,6 +25,27 @@ ANDROID_INVENTORY = {
 }
 SHARED_REFS = ("netcat-ip.dat", "netcat-ru.dat", "ru.srs", "ads.srs", "malware.srs")
 
+# Plausibility window for a release version parsed as a UTC timestamp.
+EPOCH_MIN = 1577836800  # 2020-01-01T00:00:00Z
+EPOCH_MAX = 4102444800  # 2100-01-01T00:00:00Z
+
+
+def release_epoch(version) -> int | None:
+    """Unix timestamp encoded by a release version (YYYYMMDDHHMMSS, UTC).
+
+    Returns None for versions that do not parse as a plausible UTC timestamp
+    (legacy or synthetic versions such as 1 or 202612312203), so finalize_incy
+    stays backward compatible and only real releases carry LastUpdated."""
+    text = str(version)
+    if not re.fullmatch(r"[0-9]{14}", text):
+        return None
+    try:
+        moment = datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    epoch = int(moment.timestamp())
+    return epoch if EPOCH_MIN <= epoch <= EPOCH_MAX else None
+
 
 def finalize_incy(dist, adist, version, base):
     path = adist / "incy-autorouting.json"
@@ -41,6 +63,16 @@ def finalize_incy(dist, adist, version, base):
         if field == "Geoipurl" and base[name] != {"size": len(data), "sha256": digest}:
             raise ValueError("Shared DAT mismatch")
         cfg[field] = f"https://github.com/akapustyanik/NetCat-Geo/releases/download/ru-{version}/{name}"
+    # INCY docs (docs.incy.cc/routing): LastUpdated is a documented profile field
+    # ("Unix timestamp. Controls forced geo file updates on first save or when
+    # updating the profile with a newer timestamp"). Pinned DAT URLs are immutable
+    # per release, so the geo refresh must be signalled by a monotonic freshness
+    # marker: every real release bumps it, which makes the client re-check (and
+    # re-download changed files via the .sha256 sidecars) on its autorouting
+    # profile update instead of staying frozen at the import-time release.
+    epoch = release_epoch(version)
+    if epoch is not None:
+        cfg["LastUpdated"] = str(epoch)
     path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
